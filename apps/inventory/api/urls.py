@@ -1,12 +1,36 @@
 from django.urls import path
 from apps.inventory.api.views import (
+    approve_stock_count,
+    approve_transfer,
+    branch_batches,
     branch_inventory_list,
+    branch_inventory_losses,
     branch_stock_adjust,
+    branch_stock_counts,
     branch_stock_movements,
+    company_transfers,
+    dispatch_transfer,
+    expiration_alerts,
+    expiring_products,
+    receive_transfer,
+    resolve_expiration_alert,
+    snooze_expiration_alert,
 )
 
 urlpatterns = [
     path("branches/<uuid:branch_id>/", branch_inventory_list, name="branch-inventory"),
     path("branches/<uuid:branch_id>/adjust/", branch_stock_adjust, name="branch-inventory-adjust"),
     path("branches/<uuid:branch_id>/movements/", branch_stock_movements, name="branch-stock-movements"),
+    path("branches/<uuid:branch_id>/batches/", branch_batches, name="branch-batches"),
+    path("branches/<uuid:branch_id>/expiring-products/", expiring_products, name="branch-expiring-products"),
+    path("branches/<uuid:branch_id>/expiration-alerts/", expiration_alerts, name="branch-expiration-alerts"),
+    path("alerts/<uuid:alert_id>/snooze/", snooze_expiration_alert, name="alert-snooze"),
+    path("alerts/<uuid:alert_id>/resolve/", resolve_expiration_alert, name="alert-resolve"),
+    path("companies/<uuid:company_id>/transfers/", company_transfers, name="company-transfers"),
+    path("transfers/<uuid:transfer_id>/approve/", approve_transfer, name="transfer-approve"),
+    path("transfers/<uuid:transfer_id>/dispatch/", dispatch_transfer, name="transfer-dispatch"),
+    path("transfers/<uuid:transfer_id>/receive/", receive_transfer, name="transfer-receive"),
+    path("branches/<uuid:branch_id>/stock-counts/", branch_stock_counts, name="branch-stock-counts"),
+    path("stock-counts/<uuid:count_id>/approve/", approve_stock_count, name="stock-count-approve"),
+    path("branches/<uuid:branch_id>/losses/", branch_inventory_losses, name="branch-losses"),
 ]

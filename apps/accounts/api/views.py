@@ -13,6 +13,7 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.accounts.api.serializer import (
+    EmployeeDeviceSerializer,
     LoginSerializer,
     LogoutSerializer,
     PasswordResetConfirmSerializer,
@@ -21,6 +22,7 @@ from apps.accounts.api.serializer import (
     UserProfileSerializer,
     build_user_context,
 )
+from apps.accounts.models import EmployeeDevice
 
 User = get_user_model()
 
@@ -140,3 +142,38 @@ def password_reset_confirm(request):
     user.set_password(serializer.validated_data["new_password"])
     user.save(update_fields=["password"])
     return Response({"detail": "Password has been reset successfully."}, status=status.HTTP_200_OK)
+
+
+@extend_schema(methods=["GET"], responses=EmployeeDeviceSerializer(many=True), tags=["Auth & Devices"])
+@extend_schema(methods=["POST"], request=EmployeeDeviceSerializer, responses=EmployeeDeviceSerializer, tags=["Auth & Devices"])
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def my_devices(request):
+    if request.method == "GET":
+        devices = EmployeeDevice.objects.filter(user=request.user).order_by("-last_login_at")
+        return Response(EmployeeDeviceSerializer(devices, many=True).data)
+
+    serializer = EmployeeDeviceSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    device, _ = EmployeeDevice.objects.update_or_create(
+        user=request.user,
+        device_identifier=serializer.validated_data["device_identifier"],
+        defaults={
+            "device_name": serializer.validated_data["device_name"],
+            "device_type": serializer.validated_data.get("device_type", EmployeeDevice.DeviceType.MOBILE),
+            "is_active": True,
+        },
+    )
+    return Response(EmployeeDeviceSerializer(device).data, status=status.HTTP_201_CREATED)
+
+
+@extend_schema(responses=EmployeeDeviceSerializer, tags=["Auth & Devices"])
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def revoke_device(request, device_id):
+    device = EmployeeDevice.objects.filter(id=device_id, user=request.user).first()
+    if not device:
+        return Response({"detail": "Device not found."}, status=status.HTTP_404_NOT_FOUND)
+    device.is_active = False
+    device.save(update_fields=["is_active"])
+    return Response(EmployeeDeviceSerializer(device).data)

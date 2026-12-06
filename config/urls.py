@@ -18,9 +18,7 @@ urlpatterns = [
     path('api/docs/', SpectacularSwaggerView.as_view(url_name='schema'), name='swagger-ui'),
     path('api/redoc/', SpectacularRedocView.as_view(url_name='schema'), name='redoc'),
 
-    # Existing legacy prefixes (kept for compatibility)
-    path("company/api/", include('apps.companies.api.urls')),
-    path("branches/api/", include('apps.branches.api.urls')),
+    # API root index
     path("api/", include('api.urls')),
 
     # Versioned v1 APIs
@@ -33,4 +31,5 @@ urlpatterns = [
     path("api/v1/sales/", include('apps.sales.api.urls')),
     path("api/v1/audit/", include('apps.audit.api.urls')),
     path("api/v1/branding/", include('apps.branding.api.urls')),
+    path("api/v1/purchasing/", include('apps.purchasing.api.urls')),
 ]

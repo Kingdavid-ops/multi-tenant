@@ -71,6 +71,7 @@ INSTALLED_APPS = [
     "apps.permissions.apps.PermissionsConfig",
     "apps.audit.apps.AuditConfig",
     "apps.branding.apps.BrandingConfig",
+    "apps.purchasing.apps.PurchasingConfig",
 ]
 
 REST_FRAMEWORK = {

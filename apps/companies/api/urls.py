@@ -11,7 +11,6 @@ from apps.companies.api.views import (
 )
 
 urlpatterns = [
-    path("company/", company, name="company"),
     path("", company, name="company-list-create"),
     path("<uuid:company_id>/", company_detail, name="company-detail"),
     path("<uuid:company_id>/dashboard/", company_dashboard, name="company-dashboard"),

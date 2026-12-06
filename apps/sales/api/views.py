@@ -1,6 +1,7 @@
 import uuid
 from decimal import Decimal
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
@@ -11,11 +12,40 @@ from rest_framework.response import Response
 from apps.audit.services import log_audit
 from apps.branding.models import CompanyBranding
 from apps.catalog.models import Product, ProductVariant
-from apps.inventory.models import BranchInventory, StockMovement
+from apps.inventory.models import BranchInventory, InventoryLoss, StockMovement
 from apps.inventory.services import adjust_branch_stock
-from apps.permissions.services import has_branch_permission, require_branch_permission
-from apps.sales.api.serializer import POSCheckoutSerializer, ReceiptSerializer, SaleSerializer
-from apps.sales.models import Payment, Receipt, Sale, SaleItem
+from apps.permissions.services import (
+    get_company_and_membership,
+    has_branch_permission,
+    require_branch_permission,
+)
+from apps.sales.api.serializer import (
+    CashierShiftSerializer,
+    CloseShiftSerializer,
+    CreateReturnSerializer,
+    CustomerSerializer,
+    ExpenseSerializer,
+    OpenShiftSerializer,
+    POSCheckoutSerializer,
+    POSDeviceSerializer,
+    PrinterSerializer,
+    ProductReturnSerializer,
+    ReceiptSerializer,
+    SaleSerializer,
+)
+from apps.sales.models import (
+    CashierShift,
+    Customer,
+    Expense,
+    POSDevice,
+    Payment,
+    Printer,
+    ProductReturn,
+    Receipt,
+    Refund,
+    Sale,
+    SaleItem,
+)
 
 
 @extend_schema(request=POSCheckoutSerializer, responses=SaleSerializer, tags=["POS & Sales"])
@@ -147,6 +177,17 @@ def pos_checkout(request, branch_id):
             )
         change_given = (amount_paid - total_amount).quantize(Decimal("0.01"))
 
+        customer_obj = None
+        if data.get("customer_id"):
+            customer_obj = Customer.objects.filter(
+                id=data["customer_id"], company=branch.company
+            ).first()
+            if not customer_obj:
+                return Response(
+                    {"detail": "Customer not found in this company."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
         sale_ref = f"SALE-{uuid.uuid4().hex[:12].upper()}"
         sale = Sale.objects.create(
             company=branch.company,
@@ -155,8 +196,9 @@ def pos_checkout(request, branch_id):
             reference=sale_ref,
             idempotency_key=idem_key,
             pos_device_id=data.get("pos_device_id", ""),
-            customer_name=data.get("customer_name", ""),
-            customer_phone=data.get("customer_phone", ""),
+            customer=customer_obj,
+            customer_name=customer_obj.name if customer_obj else data.get("customer_name", ""),
+            customer_phone=customer_obj.phone_number if customer_obj else data.get("customer_phone", ""),
             subtotal=subtotal,
             discount_total=discount_total,
             tax_total=tax_total,
@@ -243,6 +285,10 @@ def pos_checkout(request, branch_id):
             verification_token=verification_token,
             snapshot=snapshot,
         )
+
+        if customer_obj:
+            customer_obj.total_spent += total_amount
+            customer_obj.save(update_fields=["total_spent"])
 
         log_audit(
             company=branch.company,
@@ -348,3 +394,316 @@ def public_receipt_verify(request, verification_token):
             "items": snap.get("items", []),
         }
     )
+
+
+# ---- Customers ----
+
+@extend_schema(methods=["GET"], responses=CustomerSerializer(many=True), tags=["Customers"])
+@extend_schema(methods=["POST"], request=CustomerSerializer, responses=CustomerSerializer, tags=["Customers"])
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def company_customers(request, company_id):
+    company, _ = get_company_and_membership(request.user, company_id)
+    if request.method == "GET":
+        qs = Customer.objects.filter(company=company).order_by("name")
+        search = request.query_params.get("search", "").strip()
+        if search:
+            qs = qs.filter(name__icontains=search) | qs.filter(phone_number__icontains=search)
+        return Response(CustomerSerializer(qs, many=True).data)
+
+    serializer = CustomerSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    customer = serializer.save(company=company)
+    return Response(CustomerSerializer(customer).data, status=status.HTTP_201_CREATED)
+
+
+@extend_schema(responses=SaleSerializer(many=True), tags=["Customers"])
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def customer_purchases(request, customer_id):
+    customer = Customer.objects.filter(id=customer_id).first()
+    if not customer:
+        return Response({"detail": "Customer not found."}, status=status.HTTP_404_NOT_FOUND)
+    get_company_and_membership(request.user, customer.company_id)
+    sales = (
+        Sale.objects.filter(customer=customer)
+        .select_related("receipt", "cashier")
+        .prefetch_related("items", "payments")
+        .order_by("-created_at")
+    )
+    return Response(SaleSerializer(sales, many=True).data)
+
+
+# ---- Returns & Refunds ----
+
+@extend_schema(methods=["GET"], responses=ProductReturnSerializer(many=True), tags=["Returns & Refunds"])
+@extend_schema(methods=["POST"], request=CreateReturnSerializer, responses=ProductReturnSerializer, tags=["Returns & Refunds"])
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def branch_returns(request, branch_id):
+    if request.method == "GET":
+        branch, _, _ = require_branch_permission(request.user, branch_id, "sale.view")
+        returns = (
+            ProductReturn.objects.filter(branch=branch)
+            .select_related("product", "refund")
+            .order_by("-created_at")
+        )
+        return Response(ProductReturnSerializer(returns, many=True).data)
+
+    branch, _, _ = require_branch_permission(request.user, branch_id, "pos.refund")
+    serializer = CreateReturnSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+
+    sale = Sale.objects.filter(id=data["sale_id"], branch=branch).first()
+    if not sale:
+        return Response({"detail": "Original sale not found in this branch."}, status=status.HTTP_404_NOT_FOUND)
+
+    product = Product.objects.filter(id=data["product_id"], company=branch.company).first()
+    if not product:
+        return Response({"detail": "Product not found in company."}, status=status.HTTP_404_NOT_FOUND)
+
+    variant = None
+    if data.get("variant_id"):
+        variant = ProductVariant.objects.filter(id=data["variant_id"], product=product).first()
+
+    with transaction.atomic():
+        ret = ProductReturn.objects.create(
+            company=branch.company,
+            branch=branch,
+            sale=sale,
+            product=product,
+            variant=variant,
+            quantity=data["quantity"],
+            condition=data["condition"],
+            return_to_stock=(
+                data["return_to_stock"] and data["condition"] == ProductReturn.Condition.SELLABLE
+            ),
+            reason=data.get("reason", ""),
+            processed_by=request.user,
+        )
+
+        # Only sellable items return to available inventory; damaged/expired go to InventoryLoss
+        if ret.return_to_stock:
+            adjust_branch_stock(
+                branch=branch,
+                product=product,
+                variant=variant,
+                quantity_delta=data["quantity"],
+                movement_type=StockMovement.MovementType.RETURN,
+                performed_by=request.user,
+                reference=sale.reference,
+                reason=f"Customer return: {data.get('reason', '')}",
+            )
+        else:
+            loss_type = (
+                InventoryLoss.LossType.EXPIRED
+                if data["condition"] == ProductReturn.Condition.EXPIRED
+                else InventoryLoss.LossType.DEFECTIVE_RETURN
+            )
+            InventoryLoss.objects.create(
+                company=branch.company,
+                branch=branch,
+                product=product,
+                variant=variant,
+                loss_type=loss_type,
+                quantity=data["quantity"],
+                estimated_value=(data["quantity"] * product.purchase_price).quantize(Decimal("0.01")),
+                reason=data.get("reason", "Returned non-sellable item"),
+                recorded_by=request.user,
+            )
+
+        if data["refund_amount"] > Decimal("0.00"):
+            Refund.objects.create(
+                company=branch.company,
+                branch=branch,
+                sale=sale,
+                product_return=ret,
+                reference=f"RFD-{uuid.uuid4().hex[:10].upper()}",
+                amount=data["refund_amount"],
+                method=data["refund_method"],
+                status=Refund.Status.COMPLETED,
+                requested_by=request.user,
+                approved_by=request.user,
+            )
+            if data["refund_amount"] >= sale.total_amount:
+                sale.payment_status = Sale.PaymentStatus.REFUNDED
+                sale.save(update_fields=["payment_status"])
+
+        log_audit(
+            company=branch.company,
+            branch=branch,
+            user=request.user,
+            action="sale.refund_processed",
+            target_model="ProductReturn",
+            target_id=ret.id,
+            metadata={
+                "sale_reference": sale.reference,
+                "condition": ret.condition,
+                "returned_to_stock": ret.return_to_stock,
+                "refund_amount": str(data["refund_amount"]),
+            },
+        )
+
+    ret.refresh_from_db()
+    return Response(ProductReturnSerializer(ret).data, status=status.HTTP_201_CREATED)
+
+
+# ---- Cashier Shifts ----
+
+@extend_schema(responses=CashierShiftSerializer(many=True), tags=["Cashier Shifts"])
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def branch_shifts(request, branch_id):
+    branch, _, _ = require_branch_permission(request.user, branch_id, "sale.view")
+    shifts = CashierShift.objects.filter(branch=branch).select_related("cashier")
+    return Response(CashierShiftSerializer(shifts, many=True).data)
+
+
+@extend_schema(request=OpenShiftSerializer, responses=CashierShiftSerializer, tags=["Cashier Shifts"])
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def open_shift(request, branch_id):
+    branch, _, _ = require_branch_permission(request.user, branch_id, "pos.sell")
+    if CashierShift.objects.filter(
+        branch=branch, cashier=request.user, status=CashierShift.Status.OPEN
+    ).exists():
+        return Response(
+            {"detail": "You already have an open shift on this branch."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    serializer = OpenShiftSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    device = None
+    if serializer.validated_data.get("pos_device_id"):
+        device = POSDevice.objects.filter(
+            id=serializer.validated_data["pos_device_id"], branch=branch
+        ).first()
+
+    shift = CashierShift.objects.create(
+        company=branch.company,
+        branch=branch,
+        cashier=request.user,
+        pos_device=device,
+        opening_cash=serializer.validated_data["opening_cash"],
+        expected_cash=serializer.validated_data["opening_cash"],
+    )
+    return Response(CashierShiftSerializer(shift).data, status=status.HTTP_201_CREATED)
+
+
+@extend_schema(request=CloseShiftSerializer, responses=CashierShiftSerializer, tags=["Cashier Shifts"])
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def close_shift(request, shift_id):
+    shift = CashierShift.objects.filter(id=shift_id).first()
+    if not shift:
+        return Response({"detail": "Shift not found."}, status=status.HTTP_404_NOT_FOUND)
+    branch, company_membership, _ = require_branch_permission(request.user, shift.branch_id, "pos.sell")
+    if shift.cashier_id != request.user.id and not company_membership.is_owner:
+        return Response({"detail": "You can only close your own shift."}, status=status.HTTP_403_FORBIDDEN)
+    if shift.status != CashierShift.Status.OPEN:
+        return Response({"detail": "Shift is already closed."}, status=status.HTTP_400_BAD_REQUEST)
+
+    serializer = CloseShiftSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    now = timezone.now()
+
+    cash_in = (
+        Payment.objects.filter(
+            sale__branch=branch,
+            sale__cashier=shift.cashier,
+            method=Payment.Method.CASH,
+            created_at__gte=shift.opened_at,
+            created_at__lte=now,
+        ).aggregate(total=Sum("amount"))["total"]
+        or Decimal("0.00")
+    )
+    cash_out = (
+        Refund.objects.filter(
+            branch=branch,
+            method=Payment.Method.CASH,
+            created_at__gte=shift.opened_at,
+            created_at__lte=now,
+        ).aggregate(total=Sum("amount"))["total"]
+        or Decimal("0.00")
+    )
+
+    expected = shift.opening_cash + cash_in - cash_out
+    actual = serializer.validated_data["actual_cash"]
+    shift.expected_cash = expected
+    shift.actual_cash = actual
+    shift.discrepancy = actual - expected
+    shift.closed_at = now
+    shift.status = CashierShift.Status.CLOSED
+    shift.save(
+        update_fields=["expected_cash", "actual_cash", "discrepancy", "closed_at", "status"]
+    )
+    return Response(CashierShiftSerializer(shift).data)
+
+
+@extend_schema(responses=CashierShiftSerializer, tags=["Cashier Shifts"])
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def approve_shift(request, shift_id):
+    shift = CashierShift.objects.filter(id=shift_id).first()
+    if not shift:
+        return Response({"detail": "Shift not found."}, status=status.HTTP_404_NOT_FOUND)
+    require_branch_permission(request.user, shift.branch_id, "report.view_branch")
+    if shift.status != CashierShift.Status.CLOSED:
+        return Response({"detail": "Shift must be closed before approval."}, status=status.HTTP_400_BAD_REQUEST)
+    shift.status = CashierShift.Status.APPROVED
+    shift.approved_by = request.user
+    shift.save(update_fields=["status", "approved_by"])
+    return Response(CashierShiftSerializer(shift).data)
+
+
+# ---- Expenses ----
+
+@extend_schema(methods=["GET"], responses=ExpenseSerializer(many=True), tags=["Expenses"])
+@extend_schema(methods=["POST"], request=ExpenseSerializer, responses=ExpenseSerializer, tags=["Expenses"])
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def branch_expenses(request, branch_id):
+    if request.method == "GET":
+        branch, _, _ = require_branch_permission(request.user, branch_id, "report.view_branch")
+        expenses = Expense.objects.filter(branch=branch)
+        return Response(ExpenseSerializer(expenses, many=True).data)
+
+    branch, _, _ = require_branch_permission(request.user, branch_id, "report.view_branch")
+    serializer = ExpenseSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    expense = serializer.save(company=branch.company, branch=branch, recorded_by=request.user)
+    return Response(ExpenseSerializer(expense).data, status=status.HTTP_201_CREATED)
+
+
+# ---- Printers & POS Devices ----
+
+@extend_schema(methods=["GET"], responses=PrinterSerializer(many=True), tags=["Printers & POS Devices"])
+@extend_schema(methods=["POST"], request=PrinterSerializer, responses=PrinterSerializer, tags=["Printers & POS Devices"])
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def branch_printers(request, branch_id):
+    branch, _, _ = require_branch_permission(request.user, branch_id, "pos.sell")
+    if request.method == "GET":
+        return Response(PrinterSerializer(Printer.objects.filter(branch=branch), many=True).data)
+
+    serializer = PrinterSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    printer = serializer.save(company=branch.company, branch=branch)
+    return Response(PrinterSerializer(printer).data, status=status.HTTP_201_CREATED)
+
+
+@extend_schema(methods=["GET"], responses=POSDeviceSerializer(many=True), tags=["Printers & POS Devices"])
+@extend_schema(methods=["POST"], request=POSDeviceSerializer, responses=POSDeviceSerializer, tags=["Printers & POS Devices"])
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def branch_pos_devices(request, branch_id):
+    branch, _, _ = require_branch_permission(request.user, branch_id, "pos.sell")
+    if request.method == "GET":
+        return Response(POSDeviceSerializer(POSDevice.objects.filter(branch=branch), many=True).data)
+
+    serializer = POSDeviceSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    device = serializer.save(company=branch.company, branch=branch)
+    return Response(POSDeviceSerializer(device).data, status=status.HTTP_201_CREATED)

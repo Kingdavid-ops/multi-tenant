@@ -5,6 +5,7 @@ from django.db import transaction
 from rest_framework import serializers
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from apps.accounts.models import EmployeeDevice
 from apps.audit.services import log_audit
 from apps.branches.models import Branch, Membership as BranchMembership
 from apps.branding.models import CompanyBranding, UserAppearancePreference
@@ -161,6 +162,21 @@ class PasswordResetConfirmSerializer(serializers.Serializer):
     def validate_new_password(self, value):
         validate_password(value)
         return value
+
+
+class EmployeeDeviceSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = EmployeeDevice
+        fields = [
+            "id",
+            "device_name",
+            "device_identifier",
+            "device_type",
+            "is_active",
+            "last_login_at",
+            "created_at",
+        ]
+        read_only_fields = ["id", "is_active", "last_login_at", "created_at"]
 
 
 def build_user_context(user) -> dict:

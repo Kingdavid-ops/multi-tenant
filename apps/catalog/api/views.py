@@ -1,6 +1,10 @@
+import csv
+import io
 import uuid
+from decimal import Decimal, InvalidOperation
 from django.db import transaction
 from django.db.models import Q
+from django.http import HttpResponse
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
@@ -8,6 +12,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from apps.audit.services import log_audit
+from apps.purchasing.models import ProductPriceHistory
 from apps.catalog.api.serializer import (
     BarcodeAssignSerializer,
     ProductBarcodeSerializer,
@@ -155,6 +160,16 @@ def product_detail(request, company_id, product_id):
         product = serializer.save()
 
         if product.purchase_price != old_purchase or product.selling_price != old_selling:
+            ProductPriceHistory.objects.create(
+                company=company,
+                product=product,
+                old_purchase_price=old_purchase,
+                new_purchase_price=product.purchase_price,
+                old_selling_price=old_selling,
+                new_selling_price=product.selling_price,
+                changed_by=request.user,
+                reason=request.data.get("price_change_reason", ""),
+            )
             log_audit(
                 company=company,
                 user=request.user,
@@ -297,4 +312,121 @@ def branch_barcode_lookup(request, branch_id):
             "available_quantity": str(available_qty),
             "in_stock": is_available,
         }
+    )
+
+
+@extend_schema(tags=["Catalog"])
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def export_products_csv(request, company_id):
+    company, _ = require_company_permission(request.user, company_id, "product.view")
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = f'attachment; filename="{company.name}_products.csv"'
+    writer = csv.writer(response)
+    writer.writerow(
+        ["name", "sku", "barcode", "unit_of_measurement", "purchase_price", "selling_price", "min_stock_level"]
+    )
+    products = Product.objects.filter(company=company).prefetch_related("barcodes").order_by("name")
+    for p in products:
+        first_bc = p.barcodes.first()
+        writer.writerow(
+            [
+                p.name,
+                p.sku,
+                first_bc.barcode if first_bc else "",
+                p.unit_of_measurement,
+                str(p.purchase_price),
+                str(p.selling_price),
+                str(p.min_stock_level),
+            ]
+        )
+    return response
+
+
+@extend_schema(tags=["Catalog"])
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def import_products_csv(request, company_id):
+    company, _ = require_company_permission(request.user, company_id, "product.create")
+    preview = str(request.query_params.get("preview", request.data.get("preview", "true"))).lower() == "true"
+
+    uploaded_file = request.FILES.get("file")
+    if uploaded_file:
+        csv_text = uploaded_file.read().decode("utf-8-sig")
+    else:
+        csv_text = request.data.get("csv_content", "")
+
+    if not csv_text.strip():
+        return Response({"detail": "Provide a CSV 'file' or 'csv_content'."}, status=status.HTTP_400_BAD_REQUEST)
+
+    reader = csv.DictReader(io.StringIO(csv_text))
+    existing_barcodes = set(
+        ProductBarcode.objects.filter(company=company).values_list("barcode", flat=True)
+    )
+    seen_barcodes = set()
+    valid_rows = []
+    errors = []
+
+    for idx, row in enumerate(reader, start=2):
+        name = (row.get("name") or "").strip()
+        if not name:
+            errors.append({"row": idx, "error": "Missing product name."})
+            continue
+        try:
+            selling_price = Decimal((row.get("selling_price") or "0").strip())
+            purchase_price = Decimal((row.get("purchase_price") or "0").strip())
+            min_stock = Decimal((row.get("min_stock_level") or "0").strip())
+        except InvalidOperation:
+            errors.append({"row": idx, "error": "Invalid numeric price or stock level."})
+            continue
+
+        barcode = (row.get("barcode") or "").strip()
+        if barcode:
+            if barcode in seen_barcodes or barcode in existing_barcodes:
+                errors.append({"row": idx, "error": f"Duplicate barcode '{barcode}'."})
+                continue
+            seen_barcodes.add(barcode)
+
+        valid_rows.append(
+            {
+                "name": name,
+                "sku": (row.get("sku") or "").strip(),
+                "barcode": barcode,
+                "unit_of_measurement": (row.get("unit_of_measurement") or "pcs").strip() or "pcs",
+                "purchase_price": purchase_price,
+                "selling_price": selling_price,
+                "min_stock_level": min_stock,
+            }
+        )
+
+    if preview:
+        return Response(
+            {
+                "preview": True,
+                "valid_count": len(valid_rows),
+                "error_count": len(errors),
+                "preview_rows": valid_rows[:50],
+                "errors": errors,
+            }
+        )
+
+    created_count = 0
+    with transaction.atomic():
+        for row in valid_rows:
+            bc = row.pop("barcode")
+            product = Product.objects.create(company=company, **row)
+            if bc:
+                ProductBarcode.objects.create(
+                    company=company, product=product, barcode=bc, is_internal=False
+                )
+            created_count += 1
+
+    return Response(
+        {
+            "preview": False,
+            "created_count": created_count,
+            "error_count": len(errors),
+            "errors": errors,
+        },
+        status=status.HTTP_201_CREATED,
     )
