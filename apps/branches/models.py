@@ -22,6 +22,10 @@ class Branch(models.Model):
 
     address = models.TextField()
 
+    phone_number = models.CharField(max_length=20, blank=True, default="")
+
+    operating_hours = models.JSONField(default=dict, blank=True)
+
     is_active = models.BooleanField(default=True)
 
     created_at = models.DateTimeField(

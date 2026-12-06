@@ -1,45 +1,422 @@
+import uuid
+from decimal import Decimal
+from django.contrib.auth import get_user_model
 from django.db import transaction
+from django.db.models import Count, DecimalField, ExpressionWrapper, F, Q, Sum
+from drf_spectacular.utils import extend_schema
+from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
-from rest_framework import status
 
-from apps.companies.api.serializer import CompanySerializer, MembershipSerializer
-from apps.companies.models import Membership, Company
+from apps.audit.models import AuditLog
+from apps.audit.services import log_audit
+from apps.branches.models import Branch, Membership as BranchMembership
+from apps.branding.models import CompanyBranding, UserAppearancePreference
+from apps.catalog.models import Product
+from apps.companies.api.serializer import (
+    CompanySerializer,
+    EmployeeMembershipSerializer,
+    InviteEmployeeSerializer,
+    MembershipSerializer,
+)
+from apps.companies.models import Company, Membership
+from apps.inventory.models import BranchInventory
+from apps.permissions.models import Role
+from apps.permissions.services import (
+    get_company_and_membership,
+    provision_company_roles,
+    require_company_permission,
+    require_owner,
+    revoke_user_tokens,
+)
+from apps.sales.models import Sale, SaleItem
+
+User = get_user_model()
 
 
-@api_view(['GET',"POST"])
+@extend_schema(methods=["GET"], responses=MembershipSerializer(many=True), tags=["Companies"])
+@extend_schema(methods=["POST"], request=CompanySerializer, responses=CompanySerializer, tags=["Companies"])
+@api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def company(request):
-    if request.method == 'POST':
+    if request.method == "POST":
         serializer = CompanySerializer(data=request.data)
 
         if serializer.is_valid():
             with transaction.atomic():
-                company = serializer.save()
+                company_obj = serializer.save()
 
                 Membership.objects.create(
                     user=request.user,
-                    company=company,
+                    company=company_obj,
                     is_owner=True,
-                    status="active"
+                    status=Membership.Status.ACTIVE,
+                )
+                provision_company_roles(company_obj)
+                CompanyBranding.objects.get_or_create(company=company_obj)
+                log_audit(
+                    company=company_obj,
+                    user=request.user,
+                    action="company.created",
+                    target_model="Company",
+                    target_id=company_obj.id,
+                    metadata={"name": company_obj.name},
                 )
 
             return Response(
-                CompanySerializer(company).data,
-                status=status.HTTP_201_CREATED
+                CompanySerializer(company_obj).data,
+                status=status.HTTP_201_CREATED,
             )
 
         return Response(
             serializer.errors,
-            status=status.HTTP_400_BAD_REQUEST
+            status=status.HTTP_400_BAD_REQUEST,
         )
 
-    if request.method == 'GET':
-        memberships = memberships = request.user.membership_set.select_related('company').all()
-        # companies = Company.objects.filter(
-        #     membership__user=request.user
-        # )
+    memberships = (
+        request.user.company_memberships.select_related("company")
+        .filter(status=Membership.Status.ACTIVE)
+    )
+    return Response(MembershipSerializer(memberships, many=True).data)
 
-        return Response(MembershipSerializer(memberships,many=True).data)
 
+@extend_schema(methods=["GET"], responses=CompanySerializer, tags=["Companies"])
+@extend_schema(methods=["PATCH"], request=CompanySerializer, responses=CompanySerializer, tags=["Companies"])
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAuthenticated])
+def company_detail(request, company_id):
+    if request.method == "GET":
+        company_obj, _ = get_company_and_membership(request.user, company_id)
+        return Response(CompanySerializer(company_obj).data)
+
+    company_obj, _ = require_owner(request.user, company_id)
+    serializer = CompanySerializer(company_obj, data=request.data, partial=True)
+    serializer.is_valid(raise_exception=True)
+    company_obj = serializer.save()
+    log_audit(
+        company=company_obj,
+        user=request.user,
+        action="company.updated",
+        target_model="Company",
+        target_id=company_obj.id,
+    )
+    return Response(CompanySerializer(company_obj).data)
+
+
+@extend_schema(responses=EmployeeMembershipSerializer(many=True), tags=["Employees"])
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def company_employees(request, company_id):
+    company_obj, requester_membership = require_company_permission(
+        request.user, company_id, "employee.view"
+    )
+    memberships = (
+        Membership.objects.filter(company=company_obj)
+        .select_related("user")
+        .prefetch_related("membership_set__branch", "membership_set__role")
+        .order_by("-created_at")
+    )
+    if not requester_membership.is_owner:
+        requester_branch_ids = BranchMembership.objects.filter(
+            membership=requester_membership
+        ).values_list("branch_id", flat=True)
+        memberships = memberships.filter(
+            membership_set__branch_id__in=requester_branch_ids
+        ).distinct()
+    return Response(EmployeeMembershipSerializer(memberships, many=True).data)
+
+
+@extend_schema(request=InviteEmployeeSerializer, responses=EmployeeMembershipSerializer, tags=["Employees"])
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def invite_employee(request, company_id):
+    company_obj, requester_membership = require_company_permission(
+        request.user, company_id, "employee.manage"
+    )
+    serializer = InviteEmployeeSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+
+    role = Role.objects.filter(id=data["role_id"], company=company_obj).first()
+    if not role:
+        return Response({"detail": "Role not found in this company."}, status=status.HTTP_400_BAD_REQUEST)
+
+    branches = list(Branch.objects.filter(id__in=data["branch_ids"], company=company_obj))
+    if len(branches) != len(set(data["branch_ids"])):
+        return Response(
+            {"detail": "One or more branches do not belong to this company."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if not requester_membership.is_owner:
+        allowed_branch_ids = set(
+            BranchMembership.objects.filter(membership=requester_membership).values_list(
+                "branch_id", flat=True
+            )
+        )
+        if not set(b.id for b in branches).issubset(allowed_branch_ids):
+            return Response(
+                {"detail": "You can only assign employees to branches you manage."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+    email = data["email"].strip().lower()
+    name_parts = data["full_name"].strip().split(None, 1)
+    first_name = name_parts[0]
+    last_name = name_parts[1] if len(name_parts) > 1 else ""
+
+    with transaction.atomic():
+        user = User.objects.filter(email__iexact=email).first()
+        if not user:
+            base_username = email.split("@")[0][:120]
+            username = base_username
+            if User.objects.filter(username=username).exists():
+                username = f"{base_username}_{uuid.uuid4().hex[:6]}"
+            raw_password = data.get("password") or uuid.uuid4().hex
+            user = User.objects.create_user(
+                username=username,
+                email=email,
+                password=raw_password,
+                first_name=first_name,
+                last_name=last_name,
+                phone_number=data.get("phone_number", ""),
+            )
+            UserAppearancePreference.objects.get_or_create(user=user)
+
+        membership, created = Membership.objects.get_or_create(
+            user=user,
+            company=company_obj,
+            defaults={
+                "is_owner": False,
+                "status": Membership.Status.ACTIVE,
+            },
+        )
+        if not created and membership.status == Membership.Status.REMOVED:
+            membership.status = Membership.Status.ACTIVE
+            membership.save(update_fields=["status"])
+
+        for branch_obj in branches:
+            BranchMembership.objects.update_or_create(
+                membership=membership,
+                branch=branch_obj,
+                defaults={"role": role},
+            )
+
+        log_audit(
+            company=company_obj,
+            user=request.user,
+            action="employee.invited",
+            target_model="Membership",
+            target_id=membership.id,
+            metadata={
+                "employee_email": email,
+                "role": role.name,
+                "branch_ids": [str(b.id) for b in branches],
+            },
+        )
+
+    return Response(EmployeeMembershipSerializer(membership).data, status=status.HTTP_201_CREATED)
+
+
+def _update_employee_status(request, company_id, membership_id, target_status, audit_action):
+    company_obj, _ = require_owner(request.user, company_id)
+    membership = (
+        Membership.objects.select_related("user")
+        .filter(id=membership_id, company=company_obj)
+        .first()
+    )
+    if not membership:
+        return Response({"detail": "Employee membership not found."}, status=status.HTTP_404_NOT_FOUND)
+    if membership.is_owner:
+        return Response({"detail": "Cannot modify owner membership status."}, status=status.HTTP_400_BAD_REQUEST)
+
+    membership.status = target_status
+    membership.save(update_fields=["status"])
+
+    if target_status in (Membership.Status.SUSPENDED, Membership.Status.REMOVED):
+        revoke_user_tokens(membership.user)
+
+    log_audit(
+        company=company_obj,
+        user=request.user,
+        action=audit_action,
+        target_model="Membership",
+        target_id=membership.id,
+        metadata={"employee_email": membership.user.email, "new_status": target_status},
+    )
+    return Response(EmployeeMembershipSerializer(membership).data)
+
+
+@extend_schema(responses=EmployeeMembershipSerializer, tags=["Employees"])
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def suspend_employee(request, company_id, membership_id):
+    return _update_employee_status(
+        request,
+        company_id,
+        membership_id,
+        Membership.Status.SUSPENDED,
+        "employee.suspended",
+    )
+
+
+@extend_schema(responses=EmployeeMembershipSerializer, tags=["Employees"])
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def reactivate_employee(request, company_id, membership_id):
+    return _update_employee_status(
+        request,
+        company_id,
+        membership_id,
+        Membership.Status.ACTIVE,
+        "employee.reactivated",
+    )
+
+
+@extend_schema(tags=["Employees"])
+@api_view(["DELETE"])
+@permission_classes([IsAuthenticated])
+def remove_employee(request, company_id, membership_id):
+    company_obj, _ = require_owner(request.user, company_id)
+    membership = (
+        Membership.objects.select_related("user")
+        .filter(id=membership_id, company=company_obj)
+        .first()
+    )
+    if not membership:
+        return Response({"detail": "Employee membership not found."}, status=status.HTTP_404_NOT_FOUND)
+    if membership.is_owner:
+        return Response({"detail": "Cannot remove the company owner."}, status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        membership.status = Membership.Status.REMOVED
+        membership.save(update_fields=["status"])
+        BranchMembership.objects.filter(membership=membership).delete()
+        revoke_user_tokens(membership.user)
+        log_audit(
+            company=company_obj,
+            user=request.user,
+            action="employee.removed",
+            target_model="Membership",
+            target_id=membership.id,
+            metadata={"employee_email": membership.user.email},
+        )
+    return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+@extend_schema(tags=["Reports & Dashboard"])
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def company_dashboard(request, company_id):
+    company_obj, _ = require_company_permission(
+        request.user, company_id, "report.view_company"
+    )
+
+    completed_sales = Sale.objects.filter(
+        company=company_obj, status=Sale.Status.COMPLETED
+    )
+    sales_agg = completed_sales.aggregate(
+        total_revenue=Sum("total_amount"),
+        total_sales=Count("id"),
+    )
+    total_revenue = sales_agg["total_revenue"] or Decimal("0.00")
+    total_sales = sales_agg["total_sales"] or 0
+
+    cost_expr = ExpressionWrapper(
+        F("purchase_price_snapshot") * F("quantity"),
+        output_field=DecimalField(max_digits=16, decimal_places=2),
+    )
+    items_agg = SaleItem.objects.filter(sale__in=completed_sales).aggregate(
+        total_line=Sum("line_total"),
+        total_cost=Sum(cost_expr),
+    )
+    estimated_gross_profit = (items_agg["total_line"] or Decimal("0.00")) - (
+        items_agg["total_cost"] or Decimal("0.00")
+    )
+
+    total_products = Product.objects.filter(company=company_obj, is_active=True).count()
+    inventory_items = BranchInventory.objects.filter(
+        branch__company=company_obj
+    ).select_related("product", "variant", "branch")
+
+    total_inventory_cost_value = Decimal("0.00")
+    total_inventory_retail_value = Decimal("0.00")
+    low_stock_products = []
+    for inv in inventory_items:
+        total_inventory_cost_value += (inv.quantity * inv.product.purchase_price).quantize(
+            Decimal("0.01")
+        )
+        total_inventory_retail_value += (inv.quantity * inv.effective_selling_price).quantize(
+            Decimal("0.01")
+        )
+        if inv.is_low_stock:
+            low_stock_products.append(
+                {
+                    "branch_id": str(inv.branch_id),
+                    "branch_name": inv.branch.name,
+                    "product_id": str(inv.product_id),
+                    "product_name": inv.product.name,
+                    "quantity": str(inv.quantity),
+                    "min_stock_level": str(inv.effective_min_stock),
+                }
+            )
+
+    branch_perf = list(
+        Branch.objects.filter(company=company_obj)
+        .annotate(
+            revenue=Sum(
+                "sales__total_amount",
+                filter=Q(sales__status=Sale.Status.COMPLETED),
+            ),
+            sales_count=Count(
+                "sales",
+                filter=Q(sales__status=Sale.Status.COMPLETED),
+            ),
+        )
+        .values("id", "name", "is_active", "revenue", "sales_count")
+    )
+    for b in branch_perf:
+        b["id"] = str(b["id"])
+        b["revenue"] = b["revenue"] or Decimal("0.00")
+
+    branch_perf_sorted = sorted(branch_perf, key=lambda x: x["revenue"], reverse=True)
+    for b in branch_perf_sorted:
+        b["revenue"] = str(b["revenue"])
+
+    product_perf = list(
+        SaleItem.objects.filter(sale__in=completed_sales)
+        .values("product_id", "product_name")
+        .annotate(units_sold=Sum("quantity"), revenue=Sum("line_total"))
+        .order_by("-units_sold")
+    )
+    for p in product_perf:
+        p["product_id"] = str(p["product_id"])
+        p["units_sold"] = str(p["units_sold"])
+        p["revenue"] = str(p["revenue"])
+
+    recent_activities = list(
+        AuditLog.objects.filter(company=company_obj)
+        .select_related("user", "branch")[:15]
+        .values("action", "target_model", "user__email", "branch__name", "created_at")
+    )
+
+    return Response(
+        {
+            "company_id": str(company_obj.id),
+            "company_name": company_obj.name,
+            "total_company_revenue": str(total_revenue),
+            "total_sales": total_sales,
+            "estimated_gross_profit": str(estimated_gross_profit),
+            "total_products": total_products,
+            "total_inventory_cost_value": str(total_inventory_cost_value),
+            "total_inventory_retail_value": str(total_inventory_retail_value),
+            "best_performing_branches": branch_perf_sorted[:5],
+            "poor_performing_branches": list(reversed(branch_perf_sorted[-5:])) if branch_perf_sorted else [],
+            "highest_selling_products": product_perf[:5],
+            "lowest_selling_products": list(reversed(product_perf[-5:])) if product_perf else [],
+            "low_stock_count": len(low_stock_products),
+            "low_stock_products": low_stock_products[:20],
+            "recent_activities": recent_activities,
+        }
+    )

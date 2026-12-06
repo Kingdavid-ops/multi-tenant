@@ -36,6 +36,7 @@ class Membership(models.Model):
     class Status(models.TextChoices):
         ACTIVE = "active", "Active"
         SUSPENDED = "suspended", "Suspended"
+        REMOVED = "removed", "Removed"
 
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,

@@ -1,3 +1,108 @@
-from rest_framework.decorators import api_view
-from rest_framework.response import Response
+from drf_spectacular.utils import extend_schema
 from rest_framework import status
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+from apps.audit.services import log_audit
+from apps.permissions.api.serializer import PermissionSerializer, RoleSerializer
+from apps.permissions.models import Permission, Role
+from apps.permissions.services import (
+    ensure_default_permissions,
+    get_company_and_membership,
+    require_company_permission,
+)
+
+
+@extend_schema(responses=PermissionSerializer(many=True), tags=["Permissions"])
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def permission_list(request):
+    ensure_default_permissions()
+    permissions = Permission.objects.all().order_by("codename")
+    return Response(PermissionSerializer(permissions, many=True).data)
+
+
+@extend_schema(methods=["GET"], responses=RoleSerializer(many=True), tags=["Permissions"])
+@extend_schema(methods=["POST"], request=RoleSerializer, responses=RoleSerializer, tags=["Permissions"])
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def company_roles(request, company_id):
+    if request.method == "GET":
+        company, _ = get_company_and_membership(request.user, company_id)
+        roles = Role.objects.filter(company=company).prefetch_related("permissions").order_by("name")
+        return Response(RoleSerializer(roles, many=True).data)
+
+    company, _ = require_company_permission(request.user, company_id, "role.manage")
+    serializer = RoleSerializer(data=request.data, context={"company": company})
+    serializer.is_valid(raise_exception=True)
+    role = serializer.save(company=company, is_system_role=False)
+    log_audit(
+        company=company,
+        user=request.user,
+        action="role.created",
+        target_model="Role",
+        target_id=role.id,
+        metadata={"name": role.name, "scope": role.scope},
+    )
+    return Response(RoleSerializer(role).data, status=status.HTTP_201_CREATED)
+
+
+@extend_schema(methods=["GET"], responses=RoleSerializer, tags=["Permissions"])
+@extend_schema(methods=["PATCH"], request=RoleSerializer, responses=RoleSerializer, tags=["Permissions"])
+@extend_schema(methods=["DELETE"], tags=["Permissions"])
+@api_view(["GET", "PATCH", "DELETE"])
+@permission_classes([IsAuthenticated])
+def company_role_detail(request, company_id, role_id):
+    if request.method == "GET":
+        company, _ = get_company_and_membership(request.user, company_id)
+        role = Role.objects.prefetch_related("permissions").filter(id=role_id, company=company).first()
+        if not role:
+            return Response({"detail": "Role not found."}, status=status.HTTP_404_NOT_FOUND)
+        return Response(RoleSerializer(role).data)
+
+    company, _ = require_company_permission(request.user, company_id, "role.manage")
+    role = Role.objects.prefetch_related("permissions").filter(id=role_id, company=company).first()
+    if not role:
+        return Response({"detail": "Role not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == "PATCH":
+        serializer = RoleSerializer(
+            role,
+            data=request.data,
+            partial=True,
+            context={"company": company},
+        )
+        serializer.is_valid(raise_exception=True)
+        role = serializer.save()
+        log_audit(
+            company=company,
+            user=request.user,
+            action="role.updated",
+            target_model="Role",
+            target_id=role.id,
+            metadata={"name": role.name},
+        )
+        return Response(RoleSerializer(role).data)
+
+    if role.is_system_role:
+        return Response(
+            {"detail": "System roles cannot be deleted."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if role.membership_set.exists():
+        return Response(
+            {"detail": "Cannot delete a role currently assigned to employees."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    role_name = role.name
+    role.delete()
+    log_audit(
+        company=company,
+        user=request.user,
+        action="role.deleted",
+        target_model="Role",
+        target_id=role_id,
+        metadata={"name": role_name},
+    )
+    return Response(status=status.HTTP_204_NO_CONTENT)
