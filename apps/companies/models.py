@@ -1,7 +1,8 @@
 import uuid
 
-from django.db import models
 from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.db import models
 
 
 class Company(models.Model):
@@ -52,6 +53,14 @@ class Membership(models.Model):
 
     is_owner = models.BooleanField(default=False)
 
+    role = models.ForeignKey(
+        "permissions.Role",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="company_memberships",
+    )
+
     status = models.CharField(
         max_length=20,
         choices=Status.choices,
@@ -69,3 +78,19 @@ class Membership(models.Model):
                 name="unique_company_membership"
             )
         ]
+
+    def clean(self):
+        super().clean()
+        if self.role_id is not None:
+            if self.role.company_id != self.company_id:
+                raise ValidationError(
+                    {"role": "Assigned role must belong to the same company as the membership."}
+                )
+            if self.role.scope != self.role.Scope.COMPANY:
+                raise ValidationError(
+                    {"role": "Company membership can only be assigned a company-scoped role."}
+                )
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        return super().save(*args, **kwargs)

@@ -44,5 +44,13 @@ class Role(models.Model):
 
     is_system_role = models.BooleanField(default=False)
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "name", "scope"],
+                name="unique_company_role_name_scope",
+            )
+        ]
+
     def __str__(self):
-        return f"{self.company.name} - {self.name}"
+        return f"{self.company.name} - {self.name} ({self.scope})"

@@ -25,22 +25,23 @@ def ensure_default_permissions() -> dict[str, Permission]:
 
 @transaction.atomic
 def provision_company_roles(company: Company) -> list[Role]:
-    """Seed default system roles for a newly created company."""
+    """Seed default system roles for a newly created company without overwriting custom edits."""
     perm_map = ensure_default_permissions()
-    created_roles = []
+    roles = []
     for role_name, cfg in DEFAULT_ROLE_DEFINITIONS.items():
-        role, _ = Role.objects.get_or_create(
+        role, created = Role.objects.get_or_create(
             company=company,
             name=role_name,
+            scope=cfg["scope"],
             defaults={
-                "scope": cfg["scope"],
                 "is_system_role": True,
             },
         )
-        role_perms = [perm_map[c] for c in cfg["permissions"] if c in perm_map]
-        role.permissions.set(role_perms)
-        created_roles.append(role)
-    return created_roles
+        if created:
+            role_perms = [perm_map[c] for c in cfg["permissions"] if c in perm_map]
+            role.permissions.set(role_perms)
+        roles.append(role)
+    return roles
 
 
 def get_company_and_membership(user, company_id) -> tuple[Company, CompanyMembership]:
@@ -51,7 +52,8 @@ def get_company_and_membership(user, company_id) -> tuple[Company, CompanyMember
         raise NotFound("Company not found.")
 
     membership = (
-        CompanyMembership.objects.select_related("company")
+        CompanyMembership.objects.select_related("company", "role")
+        .prefetch_related("role__permissions")
         .filter(
             user=user,
             company=company,
@@ -69,7 +71,7 @@ def get_branch_and_access(
 ) -> tuple[Branch, CompanyMembership, BranchMembership | None]:
     """
     Verify user belongs to the branch's company (active) and either owns the company
-    or holds a branch assignment for that branch.
+    or holds an active branch assignment with a valid branch-scoped role for that branch.
     """
     try:
         branch = Branch.objects.select_related("company").get(id=branch_id)
@@ -77,7 +79,7 @@ def get_branch_and_access(
         raise NotFound("Branch not found.")
 
     company_membership = (
-        CompanyMembership.objects.select_related("company")
+        CompanyMembership.objects.select_related("company", "role")
         .filter(
             user=user,
             company=branch.company,
@@ -92,13 +94,20 @@ def get_branch_and_access(
         return branch, company_membership, None
 
     branch_membership = (
-        BranchMembership.objects.select_related("role")
+        BranchMembership.objects.select_related("role", "branch", "membership")
         .prefetch_related("role__permissions")
-        .filter(membership=company_membership, branch=branch)
+        .filter(
+            membership=company_membership,
+            branch=branch,
+            is_active=True,
+            branch__company_id=company_membership.company_id,
+            role__company_id=company_membership.company_id,
+            role__scope=Role.Scope.BRANCH,
+        )
         .first()
     )
     if not branch_membership:
-        raise PermissionDenied("You are not assigned to this branch.")
+        raise PermissionDenied("You do not have active access to this branch.")
     return branch, company_membership, branch_membership
 
 
@@ -106,13 +115,17 @@ def has_company_permission(
     company_membership: CompanyMembership,
     codename: str,
 ) -> bool:
-    """Check whether a user has a permission at the company level."""
+    """Check whether a user has a permission at the company level via ownership or a company-scoped role."""
+    if not company_membership or company_membership.status != CompanyMembership.Status.ACTIVE:
+        return False
     if company_membership.is_owner:
         return True
-    return BranchMembership.objects.filter(
-        membership=company_membership,
-        role__permissions__codename=codename,
-    ).exists()
+    role = company_membership.role
+    if not role or role.company_id != company_membership.company_id:
+        return False
+    if role.scope != Role.Scope.COMPANY:
+        return False
+    return role.permissions.filter(codename=codename).exists()
 
 
 def has_branch_permission(
@@ -120,12 +133,23 @@ def has_branch_permission(
     branch_membership: BranchMembership | None,
     codename: str,
 ) -> bool:
-    """Check whether a user has a permission on a specific branch."""
+    """Check whether a user has a permission on a specific branch via ownership or a branch-scoped role."""
+    if not company_membership or company_membership.status != CompanyMembership.Status.ACTIVE:
+        return False
     if company_membership.is_owner:
         return True
-    if not branch_membership:
+    if not branch_membership or not branch_membership.is_active:
         return False
-    return branch_membership.role.permissions.filter(codename=codename).exists()
+    if branch_membership.membership_id != company_membership.id:
+        return False
+    if branch_membership.branch.company_id != company_membership.company_id:
+        return False
+    role = branch_membership.role
+    if not role or role.company_id != company_membership.company_id:
+        return False
+    if role.scope != Role.Scope.BRANCH:
+        return False
+    return role.permissions.filter(codename=codename).exists()
 
 
 def require_company_permission(user, company_id, codename: str) -> tuple[Company, CompanyMembership]:

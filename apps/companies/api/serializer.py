@@ -29,7 +29,7 @@ class EmployeeBranchAssignmentSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = BranchMembership
-        fields = ["id", "branch_id", "branch_name", "role_id", "role_name"]
+        fields = ["id", "branch_id", "branch_name", "role_id", "role_name", "is_active"]
 
 
 class EmployeeMembershipSerializer(serializers.ModelSerializer):
@@ -38,6 +38,8 @@ class EmployeeMembershipSerializer(serializers.ModelSerializer):
     first_name = serializers.CharField(source="user.first_name", read_only=True)
     last_name = serializers.CharField(source="user.last_name", read_only=True)
     phone_number = serializers.CharField(source="user.phone_number", read_only=True)
+    company_role_id = serializers.IntegerField(source="role.id", read_only=True, allow_null=True)
+    company_role_name = serializers.CharField(source="role.name", read_only=True, allow_null=True)
     branch_assignments = EmployeeBranchAssignmentSerializer(
         source="membership_set", many=True, read_only=True
     )
@@ -52,6 +54,8 @@ class EmployeeMembershipSerializer(serializers.ModelSerializer):
             "last_name",
             "phone_number",
             "is_owner",
+            "company_role_id",
+            "company_role_name",
             "status",
             "created_at",
             "branch_assignments",
@@ -63,8 +67,29 @@ class InviteEmployeeSerializer(serializers.Serializer):
     full_name = serializers.CharField(max_length=150)
     phone_number = serializers.CharField(max_length=20, required=False, allow_blank=True, default="")
     password = serializers.CharField(write_only=True, min_length=8, required=False)
-    role_id = serializers.IntegerField()
+    company_role_id = serializers.IntegerField(required=False, allow_null=True)
+    role_id = serializers.IntegerField(required=False, allow_null=True)
     branch_ids = serializers.ListField(
         child=serializers.UUIDField(),
-        allow_empty=False,
+        required=False,
+        default=list,
     )
+
+    def validate(self, attrs):
+        company_role_id = attrs.get("company_role_id")
+        role_id = attrs.get("role_id")
+        branch_ids = attrs.get("branch_ids") or []
+
+        if not company_role_id and not branch_ids:
+            raise serializers.ValidationError(
+                "Provide either company_role_id or branch_ids with role_id."
+            )
+        if branch_ids and not role_id:
+            raise serializers.ValidationError(
+                {"role_id": "role_id is required when assigning branches."}
+            )
+        if role_id and not branch_ids:
+            raise serializers.ValidationError(
+                {"branch_ids": "branch_ids is required when assigning a branch role."}
+            )
+        return attrs

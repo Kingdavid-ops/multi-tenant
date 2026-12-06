@@ -182,7 +182,8 @@ class EmployeeDeviceSerializer(serializers.ModelSerializer):
 def build_user_context(user) -> dict:
     """Return user profile plus active company memberships and branch assignments."""
     memberships = (
-        CompanyMembership.objects.select_related("company")
+        CompanyMembership.objects.select_related("company", "role")
+        .prefetch_related("role__permissions")
         .filter(user=user, status=CompanyMembership.Status.ACTIVE)
     )
     company_list = []
@@ -190,7 +191,13 @@ def build_user_context(user) -> dict:
         branch_assignments = (
             BranchMembership.objects.select_related("branch", "role")
             .prefetch_related("role__permissions")
-            .filter(membership=m)
+            .filter(
+                membership=m,
+                is_active=True,
+                branch__company_id=m.company_id,
+                role__company_id=m.company_id,
+                role__scope="branch",
+            )
         )
         branches = [
             {
@@ -202,12 +209,20 @@ def build_user_context(user) -> dict:
             }
             for bm in branch_assignments
         ]
+        company_permissions = []
+        company_role_name = None
+        if m.role and m.role.company_id == m.company_id and m.role.scope == "company":
+            company_role_name = m.role.name
+            company_permissions = list(m.role.permissions.values_list("codename", flat=True))
+
         company_list.append(
             {
                 "membership_id": m.id,
                 "company_id": str(m.company.id),
                 "company_name": m.company.name,
                 "is_owner": m.is_owner,
+                "company_role": company_role_name,
+                "company_permissions": company_permissions,
                 "status": m.status,
                 "branches": branches,
             }

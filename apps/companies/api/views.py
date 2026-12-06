@@ -113,7 +113,7 @@ def company_employees(request, company_id):
     )
     memberships = (
         Membership.objects.filter(company=company_obj)
-        .select_related("user")
+        .select_related("user", "role")
         .prefetch_related("membership_set__branch", "membership_set__role")
         .order_by("-created_at")
     )
@@ -138,22 +138,45 @@ def invite_employee(request, company_id):
     serializer.is_valid(raise_exception=True)
     data = serializer.validated_data
 
-    role = Role.objects.filter(id=data["role_id"], company=company_obj).first()
-    if not role:
-        return Response({"detail": "Role not found in this company."}, status=status.HTTP_400_BAD_REQUEST)
+    company_role = None
+    if data.get("company_role_id"):
+        company_role = Role.objects.filter(
+            id=data["company_role_id"],
+            company=company_obj,
+            scope=Role.Scope.COMPANY,
+        ).first()
+        if not company_role:
+            return Response(
+                {"detail": "Company role not found or does not have company scope in this company."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-    branches = list(Branch.objects.filter(id__in=data["branch_ids"], company=company_obj))
-    if len(branches) != len(set(data["branch_ids"])):
-        return Response(
-            {"detail": "One or more branches do not belong to this company."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+    branch_role = None
+    branches = []
+    if data.get("branch_ids"):
+        branch_role = Role.objects.filter(
+            id=data["role_id"],
+            company=company_obj,
+            scope=Role.Scope.BRANCH,
+        ).first()
+        if not branch_role:
+            return Response(
+                {"detail": "Branch role not found or does not have branch scope in this company."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        branches = list(Branch.objects.filter(id__in=data["branch_ids"], company=company_obj))
+        if len(branches) != len(set(data["branch_ids"])):
+            return Response(
+                {"detail": "One or more branches do not belong to this company."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
     if not requester_membership.is_owner:
         allowed_branch_ids = set(
-            BranchMembership.objects.filter(membership=requester_membership).values_list(
-                "branch_id", flat=True
-            )
+            BranchMembership.objects.filter(
+                membership=requester_membership, is_active=True
+            ).values_list("branch_id", flat=True)
         )
         if not set(b.id for b in branches).issubset(allowed_branch_ids):
             return Response(
@@ -189,18 +212,25 @@ def invite_employee(request, company_id):
             company=company_obj,
             defaults={
                 "is_owner": False,
+                "role": company_role,
                 "status": Membership.Status.ACTIVE,
             },
         )
+        update_fields = []
         if not created and membership.status == Membership.Status.REMOVED:
             membership.status = Membership.Status.ACTIVE
-            membership.save(update_fields=["status"])
+            update_fields.append("status")
+        if not created and company_role is not None and membership.role_id != company_role.id:
+            membership.role = company_role
+            update_fields.append("role")
+        if update_fields:
+            membership.save(update_fields=update_fields)
 
         for branch_obj in branches:
             BranchMembership.objects.update_or_create(
                 membership=membership,
                 branch=branch_obj,
-                defaults={"role": role},
+                defaults={"role": branch_role, "is_active": True},
             )
 
         log_audit(
@@ -211,7 +241,8 @@ def invite_employee(request, company_id):
             target_id=membership.id,
             metadata={
                 "employee_email": email,
-                "role": role.name,
+                "company_role": company_role.name if company_role else None,
+                "branch_role": branch_role.name if branch_role else None,
                 "branch_ids": [str(b.id) for b in branches],
             },
         )

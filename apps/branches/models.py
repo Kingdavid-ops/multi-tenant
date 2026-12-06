@@ -1,5 +1,6 @@
 import uuid
 
+from django.core.exceptions import ValidationError
 from django.db import models
 from apps.companies.models import Company
 
@@ -56,6 +57,7 @@ class Membership(models.Model):
         # related_name="branch_assignments"
     )
 
+    is_active = models.BooleanField(default=True)
 
     class Meta:
         constraints = [
@@ -64,6 +66,28 @@ class Membership(models.Model):
                 name="unique_membership_branch"
             )
         ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.membership_id is not None and self.branch_id is not None:
+            if self.membership.company_id != self.branch.company_id:
+                errors["branch"] = "Branch must belong to the same company as the company membership."
+        if self.role_id is not None and self.branch_id is not None:
+            if self.role.company_id != self.branch.company_id:
+                errors["role"] = "Role must belong to the same company as the branch."
+        if self.role_id is not None and self.membership_id is not None:
+            if self.role.company_id != self.membership.company_id:
+                errors["role"] = "Role must belong to the same company as the company membership."
+        if self.role_id is not None:
+            if self.role.scope != self.role.Scope.BRANCH:
+                errors["role"] = "Branch membership can only be assigned a branch-scoped role."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        return super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.membership.user} - {self.branch.name}"

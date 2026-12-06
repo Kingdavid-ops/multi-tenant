@@ -128,17 +128,21 @@ def assign_branch_employee(request, branch_id):
     role = Role.objects.filter(
         id=serializer.validated_data["role_id"],
         company=branch_obj.company,
+        scope=Role.Scope.BRANCH,
     ).first()
     if not role:
         return Response(
-            {"detail": "Role not found in this company."},
+            {"detail": "Role not found or does not have branch scope in this company."},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
     assignment, _ = BranchMembership.objects.update_or_create(
         membership=company_membership,
         branch=branch_obj,
-        defaults={"role": role},
+        defaults={
+            "role": role,
+            "is_active": serializer.validated_data["is_active"],
+        },
     )
     log_audit(
         company=branch_obj.company,

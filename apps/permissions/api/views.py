@@ -90,7 +90,7 @@ def company_role_detail(request, company_id, role_id):
             {"detail": "System roles cannot be deleted."},
             status=status.HTTP_400_BAD_REQUEST,
         )
-    if role.membership_set.exists():
+    if role.membership_set.exists() or role.company_memberships.exists():
         return Response(
             {"detail": "Cannot delete a role currently assigned to employees."},
             status=status.HTTP_400_BAD_REQUEST,
