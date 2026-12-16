@@ -1,22 +1,22 @@
 from django.urls import path
 from apps.companies.api.views import (
-    company,
-    company_dashboard,
-    company_detail,
-    company_employees,
-    invite_employee,
-    reactivate_employee,
-    remove_employee,
-    suspend_employee,
+    CompanyDashboardView,
+    CompanyDetailView,
+    CompanyEmployeeListView,
+    CompanyListCreateView,
+    InviteEmployeeView,
+    ReactivateEmployeeView,
+    RemoveEmployeeView,
+    SuspendEmployeeView,
 )
 
 urlpatterns = [
-    path("", company, name="company-list-create"),
-    path("<uuid:company_id>/", company_detail, name="company-detail"),
-    path("<uuid:company_id>/dashboard/", company_dashboard, name="company-dashboard"),
-    path("<uuid:company_id>/employees/", company_employees, name="company-employees"),
-    path("<uuid:company_id>/employees/invite/", invite_employee, name="company-employee-invite"),
-    path("<uuid:company_id>/employees/<int:membership_id>/suspend/", suspend_employee, name="company-employee-suspend"),
-    path("<uuid:company_id>/employees/<int:membership_id>/reactivate/", reactivate_employee, name="company-employee-reactivate"),
-    path("<uuid:company_id>/employees/<int:membership_id>/", remove_employee, name="company-employee-remove"),
+    path("", CompanyListCreateView.as_view(), name="company-list-create"),
+    path("<uuid:company_id>/", CompanyDetailView.as_view(), name="company-detail"),
+    path("<uuid:company_id>/dashboard/", CompanyDashboardView.as_view(), name="company-dashboard"),
+    path("<uuid:company_id>/employees/", CompanyEmployeeListView.as_view(), name="company-employees"),
+    path("<uuid:company_id>/employees/invite/", InviteEmployeeView.as_view(), name="company-employee-invite"),
+    path("<uuid:company_id>/employees/<int:membership_id>/suspend/", SuspendEmployeeView.as_view(), name="company-employee-suspend"),
+    path("<uuid:company_id>/employees/<int:membership_id>/reactivate/", ReactivateEmployeeView.as_view(), name="company-employee-reactivate"),
+    path("<uuid:company_id>/employees/<int:membership_id>/", RemoveEmployeeView.as_view(), name="company-employee-remove"),
 ]

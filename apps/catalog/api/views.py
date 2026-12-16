@@ -7,9 +7,9 @@ from django.db.models import Q
 from django.http import HttpResponse
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
-from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from apps.audit.services import log_audit
 from apps.purchasing.models import ProductPriceHistory
@@ -29,29 +29,29 @@ from apps.permissions.services import (
 )
 
 
-@extend_schema(methods=["GET"], responses=ProductCategorySerializer(many=True), tags=["Catalog"])
-@extend_schema(methods=["POST"], request=ProductCategorySerializer, responses=ProductCategorySerializer, tags=["Catalog"])
-@api_view(["GET", "POST"])
-@permission_classes([IsAuthenticated])
-def category_list_create(request, company_id):
-    if request.method == "GET":
+class CategoryListCreateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(responses=ProductCategorySerializer(many=True), tags=["Catalog"])
+    def get(self, request, company_id):
         company, _ = require_company_permission(request.user, company_id, "product.view")
         categories = ProductCategory.objects.filter(company=company).order_by("name")
         return Response(ProductCategorySerializer(categories, many=True).data)
 
-    company, _ = require_company_permission(request.user, company_id, "product.create")
-    serializer = ProductCategorySerializer(data=request.data, context={"company": company})
-    serializer.is_valid(raise_exception=True)
-    category = serializer.save(company=company)
-    return Response(ProductCategorySerializer(category).data, status=status.HTTP_201_CREATED)
+    @extend_schema(request=ProductCategorySerializer, responses=ProductCategorySerializer, tags=["Catalog"])
+    def post(self, request, company_id):
+        company, _ = require_company_permission(request.user, company_id, "product.create")
+        serializer = ProductCategorySerializer(data=request.data, context={"company": company})
+        serializer.is_valid(raise_exception=True)
+        category = serializer.save(company=company)
+        return Response(ProductCategorySerializer(category).data, status=status.HTTP_201_CREATED)
 
 
-@extend_schema(methods=["PATCH"], request=ProductCategorySerializer, responses=ProductCategorySerializer, tags=["Catalog"])
-@extend_schema(methods=["DELETE"], tags=["Catalog"])
-@api_view(["PATCH", "DELETE"])
-@permission_classes([IsAuthenticated])
-def category_detail(request, company_id, category_id):
-    if request.method == "PATCH":
+class CategoryDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(request=ProductCategorySerializer, responses=ProductCategorySerializer, tags=["Catalog"])
+    def patch(self, request, company_id, category_id):
         company, _ = require_company_permission(request.user, company_id, "product.edit")
         category = ProductCategory.objects.filter(id=category_id, company=company).first()
         if not category:
@@ -63,20 +63,21 @@ def category_detail(request, company_id, category_id):
         category = serializer.save()
         return Response(ProductCategorySerializer(category).data)
 
-    company, _ = require_company_permission(request.user, company_id, "product.delete")
-    category = ProductCategory.objects.filter(id=category_id, company=company).first()
-    if not category:
-        return Response({"detail": "Category not found."}, status=status.HTTP_404_NOT_FOUND)
-    category.delete()
-    return Response(status=status.HTTP_204_NO_CONTENT)
+    @extend_schema(tags=["Catalog"])
+    def delete(self, request, company_id, category_id):
+        company, _ = require_company_permission(request.user, company_id, "product.delete")
+        category = ProductCategory.objects.filter(id=category_id, company=company).first()
+        if not category:
+            return Response({"detail": "Category not found."}, status=status.HTTP_404_NOT_FOUND)
+        category.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-@extend_schema(methods=["GET"], responses=ProductSerializer(many=True), tags=["Catalog"])
-@extend_schema(methods=["POST"], request=ProductSerializer, responses=ProductSerializer, tags=["Catalog"])
-@api_view(["GET", "POST"])
-@permission_classes([IsAuthenticated])
-def product_list_create(request, company_id):
-    if request.method == "GET":
+class ProductListCreateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(responses=ProductSerializer(many=True), tags=["Catalog"])
+    def get(self, request, company_id):
         company, _ = require_company_permission(request.user, company_id, "product.view")
         qs = Product.objects.filter(company=company).prefetch_related("variants", "barcodes")
 
@@ -98,29 +99,29 @@ def product_list_create(request, company_id):
 
         return Response(ProductSerializer(qs.order_by("name"), many=True).data)
 
-    company, _ = require_company_permission(request.user, company_id, "product.create")
-    serializer = ProductSerializer(data=request.data, context={"company": company})
-    serializer.is_valid(raise_exception=True)
-    with transaction.atomic():
-        product = serializer.save(company=company)
-        log_audit(
-            company=company,
-            user=request.user,
-            action="product.created",
-            target_model="Product",
-            target_id=product.id,
-            metadata={"name": product.name, "selling_price": str(product.selling_price)},
-        )
-    return Response(ProductSerializer(product).data, status=status.HTTP_201_CREATED)
+    @extend_schema(request=ProductSerializer, responses=ProductSerializer, tags=["Catalog"])
+    def post(self, request, company_id):
+        company, _ = require_company_permission(request.user, company_id, "product.create")
+        serializer = ProductSerializer(data=request.data, context={"company": company})
+        serializer.is_valid(raise_exception=True)
+        with transaction.atomic():
+            product = serializer.save(company=company)
+            log_audit(
+                company=company,
+                user=request.user,
+                action="product.created",
+                target_model="Product",
+                target_id=product.id,
+                metadata={"name": product.name, "selling_price": str(product.selling_price)},
+            )
+        return Response(ProductSerializer(product).data, status=status.HTTP_201_CREATED)
 
 
-@extend_schema(methods=["GET"], responses=ProductSerializer, tags=["Catalog"])
-@extend_schema(methods=["PATCH"], request=ProductSerializer, responses=ProductSerializer, tags=["Catalog"])
-@extend_schema(methods=["DELETE"], tags=["Catalog"])
-@api_view(["GET", "PATCH", "DELETE"])
-@permission_classes([IsAuthenticated])
-def product_detail(request, company_id, product_id):
-    if request.method == "GET":
+class ProductDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(responses=ProductSerializer, tags=["Catalog"])
+    def get(self, request, company_id, product_id):
         company, _ = require_company_permission(request.user, company_id, "product.view")
         product = (
             Product.objects.filter(id=product_id, company=company)
@@ -131,7 +132,8 @@ def product_detail(request, company_id, product_id):
             return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
         return Response(ProductSerializer(product).data)
 
-    if request.method == "PATCH":
+    @extend_schema(request=ProductSerializer, responses=ProductSerializer, tags=["Catalog"])
+    def patch(self, request, company_id, product_id):
         company, membership = require_company_permission(request.user, company_id, "product.edit")
         product = (
             Product.objects.filter(id=product_id, company=company)
@@ -195,238 +197,244 @@ def product_detail(request, company_id, product_id):
 
         return Response(ProductSerializer(product).data)
 
-    company, _ = require_company_permission(request.user, company_id, "product.delete")
-    product = Product.objects.filter(id=product_id, company=company).first()
-    if not product:
-        return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
-    product.is_active = False
-    product.save(update_fields=["is_active"])
-    log_audit(
-        company=company,
-        user=request.user,
-        action="product.deactivated",
-        target_model="Product",
-        target_id=product.id,
-        metadata={"name": product.name},
-    )
-    return Response(status=status.HTTP_204_NO_CONTENT)
+    @extend_schema(tags=["Catalog"])
+    def delete(self, request, company_id, product_id):
+        company, _ = require_company_permission(request.user, company_id, "product.delete")
+        product = Product.objects.filter(id=product_id, company=company).first()
+        if not product:
+            return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+        product.is_active = False
+        product.save(update_fields=["is_active"])
+        log_audit(
+            company=company,
+            user=request.user,
+            action="product.deactivated",
+            target_model="Product",
+            target_id=product.id,
+            metadata={"name": product.name},
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-@extend_schema(request=BarcodeAssignSerializer, responses=ProductBarcodeSerializer, tags=["Catalog"])
-@api_view(["POST"])
-@permission_classes([IsAuthenticated])
-def generate_or_assign_barcode(request, company_id, product_id):
-    company, _ = require_company_permission(request.user, company_id, "barcode.generate")
-    product = Product.objects.filter(id=product_id, company=company).first()
-    if not product:
-        return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+class GenerateOrAssignBarcodeView(APIView):
+    permission_classes = [IsAuthenticated]
 
-    serializer = BarcodeAssignSerializer(data=request.data)
-    serializer.is_valid(raise_exception=True)
+    @extend_schema(request=BarcodeAssignSerializer, responses=ProductBarcodeSerializer, tags=["Catalog"])
+    def post(self, request, company_id, product_id):
+        company, _ = require_company_permission(request.user, company_id, "barcode.generate")
+        product = Product.objects.filter(id=product_id, company=company).first()
+        if not product:
+            return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
 
-    variant = None
-    variant_id = serializer.validated_data.get("variant_id")
-    if variant_id:
-        variant = ProductVariant.objects.filter(id=variant_id, product=product).first()
-        if not variant:
-            return Response({"detail": "Variant not found for this product."}, status=status.HTTP_404_NOT_FOUND)
+        serializer = BarcodeAssignSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
 
-    custom_code = serializer.validated_data.get("barcode", "").strip()
-    is_internal = not bool(custom_code)
-    code = custom_code or f"INT-{uuid.uuid4().hex[:10].upper()}"
+        variant = None
+        variant_id = serializer.validated_data.get("variant_id")
+        if variant_id:
+            variant = ProductVariant.objects.filter(id=variant_id, product=product).first()
+            if not variant:
+                return Response({"detail": "Variant not found for this product."}, status=status.HTTP_404_NOT_FOUND)
 
-    if ProductBarcode.objects.filter(company=company, barcode=code).exists():
+        custom_code = serializer.validated_data.get("barcode", "").strip()
+        is_internal = not bool(custom_code)
+        code = custom_code or f"INT-{uuid.uuid4().hex[:10].upper()}"
+
+        if ProductBarcode.objects.filter(company=company, barcode=code).exists():
+            return Response(
+                {"detail": "Barcode already exists in this company."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        barcode_obj = ProductBarcode.objects.create(
+            company=company,
+            product=product,
+            variant=variant,
+            barcode=code,
+            is_internal=is_internal,
+        )
+        return Response(ProductBarcodeSerializer(barcode_obj).data, status=status.HTTP_201_CREATED)
+
+
+class BranchBarcodeLookupView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(responses=dict, tags=["Catalog"])
+    def get(self, request, branch_id):
+        branch, company_membership, branch_membership = get_branch_and_access(request.user, branch_id)
+        if not (
+            has_branch_permission(company_membership, branch_membership, "pos.sell")
+            or has_branch_permission(company_membership, branch_membership, "product.view")
+        ):
+            return Response(
+                {"detail": "Missing permission to look up barcodes."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        code = request.query_params.get("code", "").strip()
+        if not code:
+            return Response({"detail": "Query parameter 'code' is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        barcode_obj = (
+            ProductBarcode.objects.select_related("product", "variant", "product__category")
+            .filter(company=branch.company, barcode=code, product__is_active=True)
+            .first()
+        )
+        if not barcode_obj:
+            return Response(
+                {"detail": "Product not found for this barcode.", "barcode": code},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        product = barcode_obj.product
+        variant = barcode_obj.variant
+        inv = BranchInventory.objects.filter(
+            branch=branch, product=product, variant=variant
+        ).first()
+
+        effective_price = product.selling_price
+        if variant and variant.selling_price_override is not None:
+            effective_price = variant.selling_price_override
+        if inv and inv.selling_price_override is not None:
+            effective_price = inv.selling_price_override
+
+        available_qty = inv.quantity if inv else 0
+        is_available = (inv.is_available if inv else True) and available_qty > 0
+
         return Response(
-            {"detail": "Barcode already exists in this company."},
-            status=status.HTTP_400_BAD_REQUEST,
+            {
+                "barcode": barcode_obj.barcode,
+                "is_internal": barcode_obj.is_internal,
+                "branch_id": str(branch.id),
+                "product_id": str(product.id),
+                "product_name": product.name,
+                "sku": variant.sku if variant and variant.sku else product.sku,
+                "variant_id": str(variant.id) if variant else None,
+                "variant_name": variant.name if variant else None,
+                "category": product.category.name if product.category else None,
+                "unit_of_measurement": product.unit_of_measurement,
+                "allow_fractional_quantity": product.allow_fractional_quantity,
+                "selling_price": str(effective_price),
+                "available_quantity": str(available_qty),
+                "in_stock": is_available,
+            }
         )
 
-    barcode_obj = ProductBarcode.objects.create(
-        company=company,
-        product=product,
-        variant=variant,
-        barcode=code,
-        is_internal=is_internal,
-    )
-    return Response(ProductBarcodeSerializer(barcode_obj).data, status=status.HTTP_201_CREATED)
 
+class ExportProductsCSVView(APIView):
+    permission_classes = [IsAuthenticated]
 
-@extend_schema(tags=["Catalog"])
-@api_view(["GET"])
-@permission_classes([IsAuthenticated])
-def branch_barcode_lookup(request, branch_id):
-    branch, company_membership, branch_membership = get_branch_and_access(request.user, branch_id)
-    if not (
-        has_branch_permission(company_membership, branch_membership, "pos.sell")
-        or has_branch_permission(company_membership, branch_membership, "product.view")
-    ):
-        return Response(
-            {"detail": "Missing permission to look up barcodes."},
-            status=status.HTTP_403_FORBIDDEN,
-        )
-
-    code = request.query_params.get("code", "").strip()
-    if not code:
-        return Response({"detail": "Query parameter 'code' is required."}, status=status.HTTP_400_BAD_REQUEST)
-
-    barcode_obj = (
-        ProductBarcode.objects.select_related("product", "variant", "product__category")
-        .filter(company=branch.company, barcode=code, product__is_active=True)
-        .first()
-    )
-    if not barcode_obj:
-        return Response(
-            {"detail": "Product not found for this barcode.", "barcode": code},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
-    product = barcode_obj.product
-    variant = barcode_obj.variant
-    inv = BranchInventory.objects.filter(
-        branch=branch, product=product, variant=variant
-    ).first()
-
-    effective_price = product.selling_price
-    if variant and variant.selling_price_override is not None:
-        effective_price = variant.selling_price_override
-    if inv and inv.selling_price_override is not None:
-        effective_price = inv.selling_price_override
-
-    available_qty = inv.quantity if inv else 0
-    is_available = (inv.is_available if inv else True) and available_qty > 0
-
-    return Response(
-        {
-            "barcode": barcode_obj.barcode,
-            "is_internal": barcode_obj.is_internal,
-            "branch_id": str(branch.id),
-            "product_id": str(product.id),
-            "product_name": product.name,
-            "sku": variant.sku if variant and variant.sku else product.sku,
-            "variant_id": str(variant.id) if variant else None,
-            "variant_name": variant.name if variant else None,
-            "category": product.category.name if product.category else None,
-            "unit_of_measurement": product.unit_of_measurement,
-            "allow_fractional_quantity": product.allow_fractional_quantity,
-            "selling_price": str(effective_price),
-            "available_quantity": str(available_qty),
-            "in_stock": is_available,
-        }
-    )
-
-
-@extend_schema(tags=["Catalog"])
-@api_view(["GET"])
-@permission_classes([IsAuthenticated])
-def export_products_csv(request, company_id):
-    company, _ = require_company_permission(request.user, company_id, "product.view")
-    response = HttpResponse(content_type="text/csv")
-    response["Content-Disposition"] = f'attachment; filename="{company.name}_products.csv"'
-    writer = csv.writer(response)
-    writer.writerow(
-        ["name", "sku", "barcode", "unit_of_measurement", "purchase_price", "selling_price", "min_stock_level"]
-    )
-    products = Product.objects.filter(company=company).prefetch_related("barcodes").order_by("name")
-    for p in products:
-        first_bc = p.barcodes.first()
+    @extend_schema(tags=["Catalog"])
+    def get(self, request, company_id):
+        company, _ = require_company_permission(request.user, company_id, "product.view")
+        response = HttpResponse(content_type="text/csv")
+        response["Content-Disposition"] = f'attachment; filename="{company.name}_products.csv"'
+        writer = csv.writer(response)
         writer.writerow(
-            [
-                p.name,
-                p.sku,
-                first_bc.barcode if first_bc else "",
-                p.unit_of_measurement,
-                str(p.purchase_price),
-                str(p.selling_price),
-                str(p.min_stock_level),
-            ]
+            ["name", "sku", "barcode", "unit_of_measurement", "purchase_price", "selling_price", "min_stock_level"]
         )
-    return response
+        products = Product.objects.filter(company=company).prefetch_related("barcodes").order_by("name")
+        for p in products:
+            first_bc = p.barcodes.first()
+            writer.writerow(
+                [
+                    p.name,
+                    p.sku,
+                    first_bc.barcode if first_bc else "",
+                    p.unit_of_measurement,
+                    str(p.purchase_price),
+                    str(p.selling_price),
+                    str(p.min_stock_level),
+                ]
+            )
+        return response
 
 
-@extend_schema(tags=["Catalog"])
-@api_view(["POST"])
-@permission_classes([IsAuthenticated])
-def import_products_csv(request, company_id):
-    company, _ = require_company_permission(request.user, company_id, "product.create")
-    preview = str(request.query_params.get("preview", request.data.get("preview", "true"))).lower() == "true"
+class ImportProductsCSVView(APIView):
+    permission_classes = [IsAuthenticated]
 
-    uploaded_file = request.FILES.get("file")
-    if uploaded_file:
-        csv_text = uploaded_file.read().decode("utf-8-sig")
-    else:
-        csv_text = request.data.get("csv_content", "")
+    @extend_schema(responses=dict, tags=["Catalog"])
+    def post(self, request, company_id):
+        company, _ = require_company_permission(request.user, company_id, "product.create")
+        preview = str(request.query_params.get("preview", request.data.get("preview", "true"))).lower() == "true"
 
-    if not csv_text.strip():
-        return Response({"detail": "Provide a CSV 'file' or 'csv_content'."}, status=status.HTTP_400_BAD_REQUEST)
+        uploaded_file = request.FILES.get("file")
+        if uploaded_file:
+            csv_text = uploaded_file.read().decode("utf-8-sig")
+        else:
+            csv_text = request.data.get("csv_content", "")
 
-    reader = csv.DictReader(io.StringIO(csv_text))
-    existing_barcodes = set(
-        ProductBarcode.objects.filter(company=company).values_list("barcode", flat=True)
-    )
-    seen_barcodes = set()
-    valid_rows = []
-    errors = []
+        if not csv_text.strip():
+            return Response({"detail": "Provide a CSV 'file' or 'csv_content'."}, status=status.HTTP_400_BAD_REQUEST)
 
-    for idx, row in enumerate(reader, start=2):
-        name = (row.get("name") or "").strip()
-        if not name:
-            errors.append({"row": idx, "error": "Missing product name."})
-            continue
-        try:
-            selling_price = Decimal((row.get("selling_price") or "0").strip())
-            purchase_price = Decimal((row.get("purchase_price") or "0").strip())
-            min_stock = Decimal((row.get("min_stock_level") or "0").strip())
-        except InvalidOperation:
-            errors.append({"row": idx, "error": "Invalid numeric price or stock level."})
-            continue
+        reader = csv.DictReader(io.StringIO(csv_text))
+        existing_barcodes = set(
+            ProductBarcode.objects.filter(company=company).values_list("barcode", flat=True)
+        )
+        seen_barcodes = set()
+        valid_rows = []
+        errors = []
 
-        barcode = (row.get("barcode") or "").strip()
-        if barcode:
-            if barcode in seen_barcodes or barcode in existing_barcodes:
-                errors.append({"row": idx, "error": f"Duplicate barcode '{barcode}'."})
+        for idx, row in enumerate(reader, start=2):
+            name = (row.get("name") or "").strip()
+            if not name:
+                errors.append({"row": idx, "error": "Missing product name."})
                 continue
-            seen_barcodes.add(barcode)
+            try:
+                selling_price = Decimal((row.get("selling_price") or "0").strip())
+                purchase_price = Decimal((row.get("purchase_price") or "0").strip())
+                min_stock = Decimal((row.get("min_stock_level") or "0").strip())
+            except InvalidOperation:
+                errors.append({"row": idx, "error": "Invalid numeric price or stock level."})
+                continue
 
-        valid_rows.append(
-            {
-                "name": name,
-                "sku": (row.get("sku") or "").strip(),
-                "barcode": barcode,
-                "unit_of_measurement": (row.get("unit_of_measurement") or "pcs").strip() or "pcs",
-                "purchase_price": purchase_price,
-                "selling_price": selling_price,
-                "min_stock_level": min_stock,
-            }
-        )
+            barcode = (row.get("barcode") or "").strip()
+            if barcode:
+                if barcode in seen_barcodes or barcode in existing_barcodes:
+                    errors.append({"row": idx, "error": f"Duplicate barcode '{barcode}'."})
+                    continue
+                seen_barcodes.add(barcode)
 
-    if preview:
+            valid_rows.append(
+                {
+                    "name": name,
+                    "sku": (row.get("sku") or "").strip(),
+                    "barcode": barcode,
+                    "unit_of_measurement": (row.get("unit_of_measurement") or "pcs").strip() or "pcs",
+                    "purchase_price": purchase_price,
+                    "selling_price": selling_price,
+                    "min_stock_level": min_stock,
+                }
+            )
+
+        if preview:
+            return Response(
+                {
+                    "preview": True,
+                    "valid_count": len(valid_rows),
+                    "error_count": len(errors),
+                    "preview_rows": valid_rows[:50],
+                    "errors": errors,
+                }
+            )
+
+        created_count = 0
+        with transaction.atomic():
+            for row in valid_rows:
+                bc = row.pop("barcode")
+                product = Product.objects.create(company=company, **row)
+                if bc:
+                    ProductBarcode.objects.create(
+                        company=company, product=product, barcode=bc, is_internal=False
+                    )
+                created_count += 1
+
         return Response(
             {
-                "preview": True,
-                "valid_count": len(valid_rows),
+                "preview": False,
+                "created_count": created_count,
                 "error_count": len(errors),
-                "preview_rows": valid_rows[:50],
                 "errors": errors,
-            }
+            },
+            status=status.HTTP_201_CREATED,
         )
-
-    created_count = 0
-    with transaction.atomic():
-        for row in valid_rows:
-            bc = row.pop("barcode")
-            product = Product.objects.create(company=company, **row)
-            if bc:
-                ProductBarcode.objects.create(
-                    company=company, product=product, barcode=bc, is_internal=False
-                )
-            created_count += 1
-
-    return Response(
-        {
-            "preview": False,
-            "created_count": created_count,
-            "error_count": len(errors),
-            "errors": errors,
-        },
-        status=status.HTTP_201_CREATED,
-    )

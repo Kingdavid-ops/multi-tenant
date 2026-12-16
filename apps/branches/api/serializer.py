@@ -18,7 +18,7 @@ class BranchUpdateSerializer(serializers.ModelSerializer):
 class AssignBranchEmployeeSerializer(serializers.Serializer):
     membership_id = serializers.IntegerField()
     role_id = serializers.IntegerField()
-    is_active = serializers.BooleanField(required=False, default=True)
+    is_active = serializers.BooleanField(required=False)
 
 
 class BranchAssignmentResponseSerializer(serializers.ModelSerializer):

@@ -471,3 +471,150 @@ class RBACAPITests(APITestCase):
             self.client.get(f"/api/v1/branches/{branch_b1_id}/").status_code,
             status.HTTP_403_FORBIDDEN,
         )
+
+    def test_delegation_boundary_removal_cleanup_and_inactive_visibility(self):
+        comp = self._register("owner_rev@example.com", "Review Corp", "Main Branch")
+        company_id = comp["company"]["id"]
+        branch_id = comp["initial_branch"]["id"]
+        self._auth(comp["access"])
+
+        acct_role = Role.objects.get(
+            company_id=company_id, name="Accountant", scope=Role.Scope.COMPANY
+        )
+        cashier_role = Role.objects.get(
+            company_id=company_id, name="Cashier", scope=Role.Scope.BRANCH
+        )
+        mgr_role = Role.objects.get(
+            company_id=company_id, name="Branch Manager", scope=Role.Scope.BRANCH
+        )
+        delegated_company_role = Role.objects.create(
+            company_id=company_id,
+            name="People Ops",
+            scope=Role.Scope.COMPANY,
+        )
+        delegated_company_role.permissions.add(
+            Permission.objects.get(codename="employee.manage"),
+            Permission.objects.get(codename="employee.view"),
+        )
+
+        # Invite an employee with a company-scoped role (People Ops) + branch assignment
+        inv_resp = self.client.post(
+            f"/api/v1/companies/{company_id}/employees/invite/",
+            {
+                "email": "people_ops@example.com",
+                "full_name": "People Ops",
+                "password": "PeoplePassword123!",
+                "company_role_id": delegated_company_role.id,
+                "role_id": mgr_role.id,
+                "branch_ids": [branch_id],
+            },
+            format="json",
+        )
+        self.assertEqual(inv_resp.status_code, status.HTTP_201_CREATED, inv_resp.data)
+        ops_membership_id = inv_resp.data["id"]
+
+        # Re-inviting active employee without company_role_id preserves existing company role
+        reinv_active = self.client.post(
+            f"/api/v1/companies/{company_id}/employees/invite/",
+            {
+                "email": "people_ops@example.com",
+                "full_name": "People Ops",
+                "role_id": mgr_role.id,
+                "branch_ids": [branch_id],
+            },
+            format="json",
+        )
+        self.assertEqual(reinv_active.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(reinv_active.data["company_role_id"], delegated_company_role.id)
+
+        # Non-owner with employee.manage CANNOT assign a company_role_id
+        self.client.credentials()
+        ops_login = self.client.post(
+            "/api/v1/auth/login/",
+            {"email": "people_ops@example.com", "password": "PeoplePassword123!"},
+            format="json",
+        )
+        self.assertEqual(ops_login.status_code, status.HTTP_200_OK)
+        self._auth(ops_login.data["access"])
+        escalate_resp = self.client.post(
+            f"/api/v1/companies/{company_id}/employees/invite/",
+            {
+                "email": "escalate@example.com",
+                "full_name": "Escalate User",
+                "password": "EscalatePassword123!",
+                "company_role_id": acct_role.id,
+            },
+            format="json",
+        )
+        self.assertEqual(escalate_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Deactivating branch assignment hides branch from list endpoints and employee roster
+        self._auth(comp["access"])
+        deact_resp = self.client.post(
+            f"/api/v1/branches/{branch_id}/assign-employee/",
+            {"membership_id": ops_membership_id, "role_id": mgr_role.id, "is_active": False},
+            format="json",
+        )
+        self.assertEqual(deact_resp.status_code, status.HTTP_200_OK)
+        self.assertFalse(deact_resp.data["is_active"])
+
+        # Updating role on deactivated assignment without is_active preserves is_active=False
+        upd_deact = self.client.post(
+            f"/api/v1/branches/{branch_id}/assign-employee/",
+            {"membership_id": ops_membership_id, "role_id": cashier_role.id},
+            format="json",
+        )
+        self.assertEqual(upd_deact.status_code, status.HTTP_200_OK)
+        self.assertFalse(upd_deact.data["is_active"])
+
+        # Re-inviting active employee to branch preserves is_active=False
+        reinv_branch = self.client.post(
+            f"/api/v1/companies/{company_id}/employees/invite/",
+            {
+                "email": "people_ops@example.com",
+                "full_name": "People Ops",
+                "role_id": mgr_role.id,
+                "branch_ids": [branch_id],
+            },
+            format="json",
+        )
+        self.assertEqual(reinv_branch.status_code, status.HTTP_201_CREATED)
+        self.assertFalse(
+            BranchMembership.objects.get(
+                membership_id=ops_membership_id, branch_id=branch_id
+            ).is_active
+        )
+
+        # Inactive branch assignment must grant no branch list or roster visibility
+        self._auth(ops_login.data["access"])
+        self.assertEqual(self.client.get("/api/v1/branches/").data, [])
+        self.assertEqual(
+            self.client.get(f"/api/v1/branches/?company={company_id}").data,
+            [],
+        )
+        self.assertEqual(
+            self.client.get(f"/api/v1/companies/{company_id}/employees/").data,
+            [],
+        )
+
+        # Owner removes employee -> clears company role; branch-only reinvite does NOT restore it
+        self._auth(comp["access"])
+        del_resp = self.client.delete(
+            f"/api/v1/companies/{company_id}/employees/{ops_membership_id}/"
+        )
+        self.assertEqual(del_resp.status_code, status.HTTP_204_NO_CONTENT)
+        removed_cm = CompanyMembership.objects.get(id=ops_membership_id)
+        self.assertIsNone(removed_cm.role_id)
+
+        reinv_removed = self.client.post(
+            f"/api/v1/companies/{company_id}/employees/invite/",
+            {
+                "email": "people_ops@example.com",
+                "full_name": "People Ops",
+                "role_id": cashier_role.id,
+                "branch_ids": [branch_id],
+            },
+            format="json",
+        )
+        self.assertEqual(reinv_removed.status_code, status.HTTP_201_CREATED)
+        self.assertIsNone(reinv_removed.data["company_role_id"])

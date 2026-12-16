@@ -1,5 +1,6 @@
 from django.urls import path
-from .views import api
-urlpatterns=[
-    path("",api,name='api')
+from .views import APIRootView
+
+urlpatterns = [
+    path("", APIRootView.as_view(), name="api"),
 ]
